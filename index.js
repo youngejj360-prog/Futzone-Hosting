@@ -1,8 +1,8 @@
 // Futzone Bot — All-in-one index.js (discord.js v14 + SQLite)
-// Includes: Welcome/Goodbye, Logs, AFK (mentions only + manual unafk),
+// Includes: Welcome, Logs, AFK (mentions only + manual unafk),
 // Vouches, Leaderboard, Staff List (highest role only),
-// Matchbet (interactive /predict + !predict),
-// Predictions (paginated + FILTER by team for both ! and /),
+// Matchbet (interactive /predict),
+// Predictions (paginated + FILTER by team),
 // Match Stats, Profile,
 // Say/DM, Reset, Blacklist (owner + bot owner only),
 // Session cleanup, and anti-crash guards.
@@ -28,6 +28,7 @@ const {
   TextInputBuilder,
   TextInputStyle,
   InteractionType,
+  MessageType,
 } = require("discord.js");
 
 const fs = require("fs"); // only used if you want to log to files later
@@ -46,23 +47,23 @@ const LOG_CHANNEL_ID = "1347352597534740602";
 const RULES_CHANNEL_ID = "1270752793119948904";
 
 const GW_HOST_ROLE_ID = "1343955031560421458";
-const LV_ALLOWED_ROLE_IDS = ["1343955031560421458"]; // who can use !lv and /lv
+const LV_ALLOWED_ROLE_IDS = ["1343955031560421458"]; // who can use /lv
 
-// OWNER ONLY permissions (for resets + setmatch in BOTH ! and /)
+// OWNER ONLY permissions (for resets + setmatch)
 const OWNER_ROLE_ID = "1343225887835033703";
 
 // Bot owner user id
 const BOT_OWNER_USER_ID = "596428982694707240";
 
-// FD perms role id (special perms role) — for say/dm/update/result, etc
-const FD_PERMS_ROLE_ID = "1338618264430968934, 1384964222550544394";
+// FD perms role ids (special perms role) — for say/dm/update/result, etc
+const FD_PERMS_ROLE_IDS = ["1338618264430968934", "1384964222550544394"];
 // Trial admin role id (for vouch perms via isFDPerms)
 const TRIAL_ADMIN_ROLE_ID = "1355596428495556759";
 
 // Matchbet channel restriction
 const MATCHBET_CHANNEL_ID = "1397281661753753671";
 
-// Staff list roles (used only for !staff and /staff)
+// Staff list roles (used only for /staff)
 const ROLE_OWNER = "1343225887835033703";
 const ROLE_CO_OWNER = "1315050307033632859";
 const ROLE_FD_PERMS = "1338618264430968934";
@@ -76,62 +77,6 @@ const ROLE_TRIAL_MOD = "1259478768376877106";
 const ROLE_HEAD_STAFF = "1348347153818587289";
 const ROLE_STAFF = "1355597706516500641";
 const ROLE_TRIAL_STAFF = "1348346952160378941";
-async function buildStaffTeamEmbeds(guild) {
-  await guild.members.fetch().catch(() => {});
-  const dash = "--------------------------------------------------";
-  let text = `**THIS IS THE STAFF TEAM OF FUTZONE :**\n${dash}\n`;
-
-  const roleBuckets = new Map();
-  for (const s of STAFF_LIST) {
-    if (s.roleId) roleBuckets.set(s.roleId, []);
-  }
-
-  for (const m of guild.members.cache.values()) {
-    if (m.user.bot) continue;
-
-    // pick the HIGHEST staff role from your STAFF_LIST order
-    const highest = STAFF_LIST.find((s) => s.roleId && m.roles.cache.has(s.roleId));
-    if (!highest) continue;
-
-    roleBuckets.get(highest.roleId).push(m);
-  }
-
-  for (const section of STAFF_LIST) {
-    text += `**${section.title}**\n`;
-    const members = (roleBuckets.get(section.roleId) || []).sort(
-      (a, b) => (b.roles.highest?.position || 0) - (a.roles.highest?.position || 0)
-    );
-
-    if (members.length === 0) {
-      text += `\n${dash}\n`;
-      continue;
-    }
-
-    text += `${members.map((m) => `<@${m.id}>`).join(" & ")}\n${dash}\n`;
-  }
-
-  const MAX = 3900;
-  const parts = [];
-  let current = "";
-
-  for (const line of text.split("\n")) {
-    if ((current + line + "\n").length > MAX) {
-      parts.push(current.trimEnd());
-      current = "";
-    }
-    current += line + "\n";
-  }
-  if (current.trim()) parts.push(current.trimEnd());
-
-  return parts.map((desc, i) => {
-    const e = fdEmbed("", desc);
-    e.setFooter({ text: `Futzone Staff Team${parts.length > 1 ? ` • Page ${i + 1}/${parts.length}` : ""}` });
-    return e;
-  });
-}
-
-// Prefix
-const PREFIX = "!";
 
 // Styling
 const EMBED_COLOR = "#0f172a";
@@ -183,6 +128,10 @@ CREATE TABLE IF NOT EXISTS predictions (
   at INTEGER NOT NULL,
   PRIMARY KEY (match_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS roster (
+  user_id TEXT PRIMARY KEY
+);
 `);
 
 /* =========================
@@ -218,6 +167,11 @@ const qIsBlacklisted = db.prepare("SELECT 1 FROM blacklist WHERE user_id=?");
 const qAddBlacklist = db.prepare("INSERT OR IGNORE INTO blacklist(user_id) VALUES(?)");
 const qDelBlacklist = db.prepare("DELETE FROM blacklist WHERE user_id=?");
 const qListBlacklist = db.prepare("SELECT user_id FROM blacklist");
+
+// roster
+const qAddRoster = db.prepare("INSERT OR IGNORE INTO roster(user_id) VALUES(?)");
+const qDelRoster = db.prepare("DELETE FROM roster WHERE user_id=?");
+const qListRoster = db.prepare("SELECT user_id FROM roster");
 
 // matches
 const qClearActive = db.prepare("UPDATE matches SET is_active=0 WHERE is_active=1");
@@ -255,10 +209,10 @@ const qResetMatchesTable = db.prepare("DELETE FROM matches");
 // temp menu selections (not saved to disk)
 const predictSessions = new Map(); // key: `${guildId}:${userId}` -> { matchId, matchName, team, createdAt }
 
-// predictions pagination sessions (for !predictions and /predictions)
+// predictions pagination sessions (for /predictions)
 const predictionPages = new Map(); // sessionId -> { matchId, matchName, createdAt, filterTeam|null }
 // ===== LEADERBOARD PAGINATION SESSIONS =====
-const leaderboardPages = new Map(); // sessionId -> { createdAt }
+const leaderboardPages = new Map(); // sessionId -> { createdAt, pages }
 
 /* =========================
    UTIL
@@ -291,11 +245,9 @@ function fdEmbed(title, description) {
   return e;
 }
 
-function sendTemp(channel, payload, ms = 5000) {
-  return channel
-    .send(payload)
-    .then((m) => setTimeout(() => m.delete().catch(() => {}), ms))
-    .catch(() => {});
+function parseMessageId(raw) {
+  const m = (raw || "").trim().match(/(?:^|\/)(\d{15,25})$/);
+  return m ? m[1] : null;
 }
 
 function hasAnyRole(member, roleIds) {
@@ -325,14 +277,14 @@ function isOwnerOrBotOwner(member) {
 function isFDPerms(member) {
   return (
     member?.id === BOT_OWNER_USER_ID ||
-    member?.roles?.cache?.has(FD_PERMS_ROLE_ID) ||
+    hasAnyRole(member, FD_PERMS_ROLE_IDS) ||
     member?.roles?.cache?.has(TRIAL_ADMIN_ROLE_ID)
   );
 }
 
 // Predictions perms: ONLY bot owner + FD perms (NOT trial admin)
 function canUsePredictions(member) {
-  return member?.id === BOT_OWNER_USER_ID || member?.roles?.cache?.has(FD_PERMS_ROLE_ID);
+  return member?.id === BOT_OWNER_USER_ID || hasAnyRole(member, FD_PERMS_ROLE_IDS);
 }
 
 async function sendLog(guild, embed) {
@@ -483,11 +435,7 @@ function buildPredictionsEmbed(guild, match, pageIndex = 0, filterTeam = null) {
   const safeIndex = Math.max(0, Math.min(pageIndex, totalPages - 1));
   const page = pages[safeIndex];
 
-  const lines = page.map((p) => {
-    const m = guild.members.cache.get(p.user_id);
-    const name = m ? m.displayName : p.user_id;
-    return `**${name}** → **${p.pick}** (Bet: ${p.bet})`;
-  });
+  const lines = page.map((p) => `<@${p.user_id}> → **${p.pick}** (Bet: ${p.bet})`);
 
   const embed = fdEmbed(
     "📈 Match Predictions",
@@ -639,7 +587,7 @@ const STAFF_LIST = [
   { title: "TRIAL STAFF :", roleId: ROLE_TRIAL_STAFF },
 ];
 async function buildStaffTeamEmbeds(guild) {
-  await guild.members.fetch().catch(() => {});
+  const roster = await fetchRosterMembers(guild);
   const dash = "--------------------------------------------------";
   let text = `**THIS IS THE STAFF TEAM OF FUTZONE :**\n${dash}\n`;
 
@@ -648,7 +596,7 @@ async function buildStaffTeamEmbeds(guild) {
     if (s.roleId) roleBuckets.set(s.roleId, []);
   }
 
-  for (const m of guild.members.cache.values()) {
+  for (const m of roster) {
     if (m.user.bot) continue;
 
     // pick the HIGHEST staff role from your STAFF_LIST order
@@ -693,8 +641,7 @@ async function buildStaffTeamEmbeds(guild) {
 }
 
 async function buildLeaderboardPages(guild) {
-  await guild.members.fetch().catch(() => {});
-  const eligible = guild.members.cache
+  const eligible = (await fetchRosterMembers(guild))
     .filter((m) => !m.user.bot)
     .filter((m) => hasAnyRole(m, LEADERBOARD_ROLE_IDS));
 
@@ -745,24 +692,37 @@ const LEADERBOARD_ROLE_IDS = [
   ROLE_TRIAL_STAFF,
 ].filter(Boolean);
 
-async function buildLeaderboardEmbed(guild) {
-  await guild.members.fetch().catch(() => {});
-  const eligible = guild.members.cache.filter((m) => hasAnyRole(m, LEADERBOARD_ROLE_IDS));
+/* =========================
+   ROSTER (staff + GW hosts the bot has seen)
+========================= */
+// Without the Server Members intent the bot cannot list members, only look up
+// ids it already knows, so it remembers everyone it sees holding one of these roles.
+const ROSTER_ROLE_IDS = [...new Set([...STAFF_LIST.map((s) => s.roleId), ...LEADERBOARD_ROLE_IDS])];
+const rosterIds = new Set(qListRoster.all().map((r) => r.user_id));
 
-  // pull all vouches top, then map onto eligible; include zeros for eligible users
-  const topRows = qTopVouches.all();
-  const vMap = new Map(topRows.map((r) => [r.user_id, r.count]));
+function rememberMember(member) {
+  if (!member?.roles?.cache || rosterIds.has(member.id) || !hasAnyRole(member, ROSTER_ROLE_IDS)) return;
+  rosterIds.add(member.id);
+  qAddRoster.run(member.id);
+}
 
-  const rows = [];
-  for (const m of eligible.values()) {
-    const count = Number(vMap.get(m.id) ?? (qGetVouches.get(m.id)?.count ?? 0));
-    rows.push({ name: m.displayName, count });
+async function fetchRosterMembers(guild) {
+  const ids = [...new Set([...rosterIds, ...qTopVouches.all().map((r) => r.user_id)])];
+  const members = [];
+
+  for (const part of chunk(ids, 100)) {
+    const found = await guild.members.fetch({ user: part, time: 5000 }).catch(() => null);
+    for (const id of part) {
+      const m = found ? found.get(id) : guild.members.cache.get(id);
+      if (m && hasAnyRole(m, ROSTER_ROLE_IDS)) {
+        rememberMember(m);
+        members.push(m);
+      } else if (found && rosterIds.delete(id)) {
+        qDelRoster.run(id);
+      }
+    }
   }
-  rows.sort((a, b) => b.count - a.count);
-
-  const top = rows.slice(0, 30);
-  const lines = top.map((r, i) => `**${i + 1})** ${r.name} has **${r.count.toLocaleString()}** vouches`);
-  return fdEmbed("Vouches Leaderboard:", lines.length ? lines.join("\n") : "No eligible users found.");
+  return members;
 }
 
 /* =========================
@@ -771,9 +731,7 @@ async function buildLeaderboardEmbed(guild) {
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
   ],
 });
 
@@ -857,7 +815,8 @@ new SlashCommandBuilder()
     .setName("say")
     .setDescription("Speak as bot (FD perms only)")
     .addStringOption((o) => o.setName("message").setDescription("Message").setRequired(true))
-    .addChannelOption((o) => o.setName("channel").setDescription("Optional channel").setRequired(false)),
+    .addChannelOption((o) => o.setName("channel").setDescription("Optional channel").setRequired(false))
+    .addStringOption((o) => o.setName("reply").setDescription("Message ID or link to reply to (optional)").setRequired(false)),
 
   new SlashCommandBuilder()
     .setName("dm")
@@ -885,6 +844,43 @@ new SlashCommandBuilder()
       s.setName("remove").setDescription("Remove user from blacklist").addUserOption((o) => o.setName("user").setDescription("User").setRequired(true))
     )
     .addSubcommand((s) => s.setName("list").setDescription("List blacklisted users")),
+
+  new SlashCommandBuilder().setName("help").setDescription("View all available commands"),
+
+  new SlashCommandBuilder().setName("unafk").setDescription("Remove your AFK status"),
+
+  new SlashCommandBuilder()
+    .setName("react")
+    .setDescription("React to a message as the bot (FD perms only)")
+    .addStringOption((o) => o.setName("message").setDescription("Message ID or link (in this channel)").setRequired(true))
+    .addStringOption((o) => o.setName("emoji").setDescription("Emoji").setRequired(true)),
+
+  new SlashCommandBuilder().setName("rules").setDescription("Repost the server rules (FD perms only)"),
+
+  new SlashCommandBuilder().setName("reload").setDescription("Restart the bot (OWNER only)"),
+
+  new SlashCommandBuilder()
+    .setName("nuke")
+    .setDescription("Ping nuke a user (admins only)")
+    .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true))
+    .addIntegerOption((o) =>
+      o.setName("seconds").setDescription("Delete after this many seconds (3-60, default 10)").setRequired(false).setMinValue(3).setMaxValue(60)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("nukefart")
+    .setDescription("Fart nuke a user (admins only)")
+    .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true))
+    .addIntegerOption((o) =>
+      o.setName("seconds").setDescription("Delete after this many seconds (3-60, default 10)").setRequired(false).setMinValue(3).setMaxValue(60)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("goon")
+    .setDescription("Goon on a user (admins only)")
+    .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
+
+  new SlashCommandBuilder().setName("fzanalyzedb").setDescription("Check database response time (admins only)"),
 ].map((c) => c.toJSON());
 
 async function registerSlash() {
@@ -897,10 +893,6 @@ async function registerSlash() {
     Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
     { body: slashCommands }
   );
-  const slashCommands = [
-    new SlashCommandBuilder().setName('help').setDescription('View all available commands'),
-    // ... all your other commands (predict, vouch, staff, etc.)
-].map(cmd => cmd.toJSON());
 }
 
 /* =========================
@@ -913,14 +905,15 @@ client.once("ready", async () => {
 });
 
 /* =========================
-   WELCOME / GOODBYE (AUTO AVATAR)
+   WELCOME (AUTO AVATAR)
 ========================= */
-client.on("guildMemberAdd", async (member) => {
-  if (member.guild.id !== GUILD_ID) return;
-  const ch = member.guild.channels.cache.get(WELCOME_CHANNEL_ID);
+// Discord's own "X joined" system message is the only join signal without the Server Members intent.
+async function sendWelcome(message) {
+  if (message.guild?.id !== GUILD_ID) return;
+  const ch = message.guild.channels.cache.get(WELCOME_CHANNEL_ID);
   if (!ch) return;
 
-  const avatar = member.user.displayAvatarURL({ size: 512, extension: "png" });
+  const avatar = message.author.displayAvatarURL({ size: 512, extension: "png" });
 
   const e = new EmbedBuilder()
     .setColor(EMBED_COLOR)
@@ -929,33 +922,17 @@ client.on("guildMemberAdd", async (member) => {
     .setFooter({ text: "Futzone Welcome" });
 
   await ch.send({ embeds: [e] }).catch(() => {});
-  await ch.send(`Welcome To Futzone ${member}`).catch(() => {});
-});
-
-client.on("guildMemberRemove", async (member) => {
-  if (member.guild.id !== GUILD_ID) return;
-  const ch = member.guild.channels.cache.get(GOODBYE_CHANNEL_ID);
-  if (!ch) return;
-
-  const user = member.user;
-  const mentionOrName = user ? `<@${user.id}>` : `**${member.displayName || "unknown-user"}**`;
-  const avatar = user ? user.displayAvatarURL({ size: 512, extension: "png" }) : null;
-
-  const e = new EmbedBuilder()
-    .setColor(EMBED_COLOR)
-    .setAuthor({ name: "Futzone Goodbye" })
-    .setFooter({ text: "Futzone Goodbye" });
-  if (avatar) e.setImage(avatar);
-
-  await ch.send({ embeds: [e] }).catch(() => {});
-  await ch.send(`Futzone Says Goodbye To ${mentionOrName}`).catch(() => {});
-});
+  await ch.send(`Welcome To Futzone ${message.author}`).catch(() => {});
+}
 
 /* =========================
    SLASH HANDLER
 ========================= */
 client.on("interactionCreate", async (interaction) => {
   try {
+    rememberMember(interaction.member);
+    interaction.options?.resolved?.members?.forEach((m) => rememberMember(m));
+
     // Global blacklist block
     if (isBlacklisted(interaction.user.id)) {
       return safeReply(interaction, { content: "❌ You are blacklisted from using this bot.", ephemeral: true });
@@ -973,7 +950,6 @@ client.on("interactionCreate", async (interaction) => {
         return safeReply(interaction, { content: "❌ This predictions page expired. Run predictions again.", ephemeral: true });
       }
 
-      await interaction.guild.members.fetch().catch(() => {});
       let nextPage = currentPage;
       if (key === "preds_prev") nextPage--;
       if (key === "preds_next") nextPage++;
@@ -1004,7 +980,7 @@ if (interaction.isButton() && interaction.customId.startsWith("lb_")) {
   if (key === "lb_prev") nextPage--;
   if (key === "lb_next") nextPage++;
 
-  const pages = await buildLeaderboardPages(interaction.guild);
+  const pages = session.pages;
   const totalPages = pages.length;
   const safeIndex = Math.max(0, Math.min(nextPage, totalPages - 1));
   const row = totalPages > 1 ? [makeLbButtons(sessionId, safeIndex, totalPages)] : [];
@@ -1118,32 +1094,27 @@ if (interaction.isButton() && interaction.customId.startsWith("lb_")) {
 if (interaction.commandName === "lv") {
   if (!canUseLv(member)) return safeReply(interaction, { content: "❌ No permission.", ephemeral: true });
 
+  await interaction.deferReply().catch(() => {});
   const pages = await buildLeaderboardPages(interaction.guild);
   const sessionId = `${interaction.guildId}_${interaction.channelId}_lb_${Date.now()}`;
-  leaderboardPages.set(sessionId, { createdAt: Date.now() });
+  leaderboardPages.set(sessionId, { createdAt: Date.now(), pages });
 
   setTimeout(() => leaderboardPages.delete(sessionId), SESSION_TTL_MS);
 
   const row = pages.length > 1 ? [makeLbButtons(sessionId, 0, pages.length)] : [];
-  return interaction.reply({ embeds: [pages[0]], components: row, allowedMentions: { parse: [] } }).catch(() => {});
+  return interaction.editReply({ embeds: [pages[0]], components: row, allowedMentions: { parse: [] } }).catch(() => {});
 }
 if (interaction.commandName === 'help') {
     const helpEmbed = new EmbedBuilder()
         .setColor('#0f172a')
         .setTitle('⚽ Futzone | Command List')
-        .setDescription('Here is a full list of all available commands for the bot:')
         .setThumbnail(interaction.guild.iconURL())
         .setTimestamp();
 
     // THIS IS THE DYNAMIC PART:
     // It loops through your registration array and adds them to the embed automatically
-    slashCommands.forEach(cmd => {
-        // Handle both raw JSON objects and SlashCommandBuilder objects
-        const name = cmd.name || cmd.toJSON().name;
-        const desc = cmd.description || cmd.toJSON().description;
-        
-        helpEmbed.addFields({ name: `/${name}`, value: desc, inline: true });
-    });
+    const lines = slashCommands.map((cmd) => `**/${cmd.name}** — ${cmd.description}`);
+    helpEmbed.setDescription(`Here is a full list of all available commands for the bot:\n\n${lines.join('\n')}`);
 
     helpEmbed.setFooter({ text: `Total Commands: ${slashCommands.length}` });
 
@@ -1268,7 +1239,6 @@ if (interaction.commandName === "fart") {
         }
       }
 
-      await interaction.guild.members.fetch().catch(() => {});
       const sessionId = `${interaction.guildId}_${interaction.channelId}_${Date.now()}`;
       predictionPages.set(sessionId, { matchId: active.matchId, matchName: active.name, createdAt: Date.now(), filterTeam });
 
@@ -1293,7 +1263,6 @@ if (interaction.commandName === "fart") {
     }
 
     if (interaction.commandName === "profile") {
-      await interaction.guild.members.fetch().catch(() => {});
       const user = interaction.options.getUser("user") || interaction.user;
       const e = buildProfileEmbed(interaction.guild, user.id);
       return interaction.reply({ embeds: [e], allowedMentions: { parse: [] } }).catch(() => {});
@@ -1330,13 +1299,16 @@ if (interaction.commandName === "fart") {
       await interaction.deferReply({ ephemeral: true }).catch(() => {});
       const channel = interaction.options.getChannel("channel") || interaction.channel;
       const text = interaction.options.getString("message", true);
+      const replyTo = parseMessageId(interaction.options.getString("reply"));
 
       if (![ChannelType.GuildText, ChannelType.PublicThread, ChannelType.PrivateThread].includes(channel.type)) {
         return interaction.editReply("❌ Unsupported channel type.").catch(() => {});
       }
 
       try {
-        await channel.send(text);
+        const repliedMsg = replyTo ? await channel.messages.fetch(replyTo).catch(() => null) : null;
+        if (repliedMsg) await repliedMsg.reply(text);
+        else await channel.send(text);
         await interaction.editReply("✅ Sent.").catch(() => {});
       } catch {
         return interaction.editReply("❌ Failed to send.").catch(() => {});
@@ -1344,7 +1316,7 @@ if (interaction.commandName === "fart") {
 
       const log = fdEmbed(
         "🗣️ /say used",
-        `**By:** <@${interaction.user.id}>\n**Channel:** <#${channel.id}>\n**Message:**\n${text.length > 900 ? text.slice(0, 900) + "..." : text}`
+        `**By:** <@${interaction.user.id}>\n**Channel:** <#${channel.id}>\n**Reply:** ${replyTo ? `\`${replyTo}\`` : "None"}\n**Message:**\n${text.length > 900 ? text.slice(0, 900) + "..." : text}`
       );
       await sendLog(interaction.guild, log);
       return;
@@ -1360,6 +1332,11 @@ if (interaction.commandName === "fart") {
       try {
         await user.send(text);
         await interaction.editReply("✅ DM sent.").catch(() => {});
+        const log = fdEmbed(
+          "📩 /dm used",
+          `**By:** <@${interaction.user.id}>\n**To:** <@${user.id}>\n**Message:**\n${text.length > 900 ? text.slice(0, 900) + "..." : text}`
+        );
+        await sendLog(interaction.guild, log);
       } catch {
         await interaction.editReply("❌ Failed to DM (user might have DMs off).").catch(() => {});
       }
@@ -1367,9 +1344,10 @@ if (interaction.commandName === "fart") {
     }
 
     if (interaction.commandName === "staff") {
+      await interaction.deferReply().catch(() => {});
       try {
         const embeds = await buildStaffTeamEmbeds(interaction.guild);
-        await interaction.reply({ embeds: [embeds[0]], allowedMentions: { parse: ["users"] } }).catch(() => {});
+        await interaction.editReply({ embeds: [embeds[0]], allowedMentions: { parse: ["users"] } }).catch(() => {});
         for (let i = 1; i < embeds.length; i++) {
           await interaction.followUp({ embeds: [embeds[i]], allowedMentions: { parse: ["users"] } }).catch(() => {});
         }
@@ -1428,6 +1406,136 @@ if (interaction.commandName === "fart") {
         return interaction.reply({ embeds: [fdEmbed("🚫 Blacklisted Users", list)], allowedMentions: { parse: [] } }).catch(() => {});
       }
     }
+
+    if (interaction.commandName === "adminpredict") {
+      if (!isFDPerms(member) && !hasAnyRole(member, [ROLE_ADMIN, ROLE_HEAD_ADMIN])) {
+        return safeReply(interaction, { content: "❌ No permission.", ephemeral: true });
+      }
+
+      const user = interaction.options.getUser("user", true);
+      const team = interaction.options.getString("team", true);
+      const bet = interaction.options.getString("bet", true);
+      const reason = interaction.options.getString("reason") || "Staff override";
+
+      const active = getActiveMatch();
+      if (!active || active.teams.length < 2) return safeReply(interaction, { content: "❌ No active match.", ephemeral: true });
+
+      const teamName = team === "A" ? active.teams[0] : active.teams[1];
+      if (!savePrediction(active.matchId, user.id, teamName, bet)) {
+        return safeReply(interaction, { content: "❌ That user already predicted.", ephemeral: true });
+      }
+
+      await interaction.channel
+        .send({
+          content: `🛠️ **Admin Prediction Added**\n<@${user.id}> predicted **${teamName}**\nBet: **${bet}**\nReason: ${reason}`,
+          allowedMentions: { users: [user.id] },
+        })
+        .catch(() => {});
+      return interaction.reply({ content: "✅ Prediction added.", ephemeral: true }).catch(() => {});
+    }
+
+    if (interaction.commandName === "unafk") {
+      if (!qGetAfk.get(interaction.user.id)) return safeReply(interaction, { content: "❌ You are not AFK.", ephemeral: true });
+
+      qDelAfk.run(interaction.user.id);
+      const e = fdEmbed(`${interaction.user.username} Welcome back from AFK!`, ``);
+      await interaction.reply({ embeds: [e] }).catch(() => {});
+      setTimeout(() => interaction.deleteReply().catch(() => {}), 3000);
+      return;
+    }
+
+    if (interaction.commandName === "react") {
+      if (!isFDPerms(member)) return safeReply(interaction, { content: "❌ No permission.", ephemeral: true });
+
+      const targetMsgId = parseMessageId(interaction.options.getString("message", true));
+      const emoji = interaction.options.getString("emoji", true).trim();
+      if (!targetMsgId) return safeReply(interaction, { content: "❌ Give a message ID or message link.", ephemeral: true });
+
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      const msgToReact = await interaction.channel.messages.fetch(targetMsgId).catch(() => null);
+      if (!msgToReact) return interaction.editReply("❌ Message not found in this channel.").catch(() => {});
+
+      try {
+        await msgToReact.react(emoji);
+      } catch {
+        return interaction.editReply("❌ Failed to react (check the emoji).").catch(() => {});
+      }
+      await interaction.editReply("✅ Reacted.").catch(() => {});
+
+      const log = fdEmbed("💠 /react used", `**By:** <@${interaction.user.id}>\n**Message ID:** \`${targetMsgId}\`\n**Emoji:** ${emoji}`);
+      await sendLog(interaction.guild, log);
+      return;
+    }
+
+    if (interaction.commandName === "rules") {
+      if (!isFDPerms(member)) return safeReply(interaction, { content: "❌ No permission.", ephemeral: true });
+
+      await interaction.deferReply({ ephemeral: true }).catch(() => {});
+      await sendRuleBook();
+      return interaction.editReply("✅ Rules updated.").catch(() => {});
+    }
+
+    if (interaction.commandName === "reload") {
+      if (!isOwnerRole(member)) return safeReply(interaction, { content: "❌ Owner only.", ephemeral: true });
+
+      // reply then exit so your process manager restarts it
+      await interaction.reply({ content: "✅ Restarting...", ephemeral: true }).catch(() => {});
+      setTimeout(() => process.exit(0), 400); // small delay so the reply shows
+      return;
+    }
+
+    if (["nuke", "nukefart", "goon"].includes(interaction.commandName)) {
+      const allowedRoles = [ROLE_HEAD_ADMIN, ROLE_ADMIN, ...FD_PERMS_ROLE_IDS];
+      if (interaction.commandName === "nuke") allowedRoles.push(ROLE_TRIAL_ADMIN);
+      if (member.id !== BOT_OWNER_USER_ID && !hasAnyRole(member, allowedRoles)) {
+        return safeReply(interaction, { content: "❌ No permission.", ephemeral: true });
+      }
+
+      const target = interaction.options.getUser("user", true);
+      await interaction.reply({ content: "✅ Sent.", ephemeral: true }).catch(() => {});
+
+      if (interaction.commandName === "goon") {
+        const wall = Array(10).fill("💦").join(" ");
+        interaction.channel
+          .send({
+            content: `\n${wall}\n💦 **GOONING ON <@${target.id}>** 💦\n${wall}\n\nhttps://media.tenor.com/zt-J3QJoWbEAAAPo/licka.mp4\n`,
+            allowedMentions: { users: [target.id] },
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const seconds = Math.max(3, Math.min(interaction.options.getInteger("seconds") || 10, 60));
+      const content =
+        interaction.commandName === "nuke" ? `<@${target.id}> 💥` : `<@${target.id}> 💥💨💦 BOOM FART NUKE 💦💨💥`;
+      const sentMessages = [];
+
+      for (let i = 0; i < 25; i++) {
+        const msg = await interaction.channel.send({ content, allowedMentions: { users: [target.id] } }).catch(() => null);
+        if (msg) sentMessages.push(msg);
+      }
+
+      // Auto delete after X seconds
+      setTimeout(() => {
+        for (const m of sentMessages) m.delete().catch(() => {});
+      }, seconds * 1000);
+      return;
+    }
+
+    if (interaction.commandName === "fzanalyzedb") {
+      if (member.id !== BOT_OWNER_USER_ID && !hasAnyRole(member, [ROLE_ADMIN, ROLE_HEAD_ADMIN])) {
+        return safeReply(interaction, { content: "❌ No permission.", ephemeral: true });
+      }
+
+      const start = Date.now();
+      try {
+        db.prepare("SELECT 1").get();
+      } catch (err) {
+        console.error(err);
+        return safeReply(interaction, { content: "❌ Database error (check console).", ephemeral: true });
+      }
+      return interaction.reply({ content: `📊 Analyzed database in **${Date.now() - start}ms**.` }).catch(() => {});
+    }
   } catch (err) {
     console.error("interactionCreate error:", err);
     // don't crash, try to tell user if possible
@@ -1437,651 +1545,11 @@ if (interaction.commandName === "fart") {
       }
     } catch {}
   }
-  if (interaction.commandName === "adminpredict") {
-
-  const member = interaction.member;
-
-  const allowed =
-    member.id === BOT_OWNER_USER_ID ||
-    member.roles.cache.has(FD_PERMS_ROLE_ID) ||
-    member.roles.cache.has(TRIAL_ADMIN_ROLE_ID) ||
-    member.roles.cache.has(ROLE_ADMIN) ||
-    member.roles.cache.has(ROLE_HEAD_ADMIN);
-
-  if (!allowed) {
-    return interaction.reply({ content: "❌ No permission.", ephemeral: true });
-  }
-
-  const user = interaction.options.getUser("user");
-  const team = interaction.options.getString("team");
-  const bet = interaction.options.getString("bet");
-  const reason = interaction.options.getString("reason") || "Staff override";
-
-  if (!currentMatch) {
-    return interaction.reply({ content: "❌ No active match.", ephemeral: true });
-  }
-
-  if (predictions.has(user.id)) {
-    return interaction.reply({
-      content: "❌ That user already predicted.",
-      ephemeral: true
-    });
-  }
-
-  predictions.set(user.id, {
-    team: team,
-    bet: bet
-  });
-
-  const teamName = team === "A" ? currentMatch.teamA : currentMatch.teamB;
-
-  await interaction.channel.send({
-    content: `🛠️ **Admin Prediction Added**\n<@${user.id}> predicted **${teamName}**\nBet: **${bet}**\nReason: ${reason}`,
-    allowedMentions: { users: [user.id] }
-  });
-
-  try {
-    await updateMatchEmbed();
-  } catch {}
-
-  return interaction.reply({
-    content: "✅ Prediction added.",
-    ephemeral: true
-  });
-}
 });
 
 /* =========================
-   PREFIX COMMANDS + AFK PINGS
+   RULES
 ========================= */
-client.on("messageCreate", async (message) => {
-  try {
-    if (message.author.bot || !message.guild) return;
-// put this near the TOP of messageCreate, after the basic guards:
-// if (message.author.bot || !message.guild) return;
-// if (BOT_DISABLED) return;
-// if (isBlacklisted(message.author.id)) return;
-
-if (message.content.trim().toLowerCase() === "fz.reload") {
-  // owner-only
-  const member = message.member;
-  const allowed = member?.id === BOT_OWNER_USER_ID || member?.roles?.cache?.has(OWNER_ROLE_ID);
-  if (!allowed) return;
-
-  // react then exit so your process manager restarts it
-  await message.react("✅").catch(() => {});
-  setTimeout(() => process.exit(0), 400); // small delay so reaction shows
-  return;
-}
-    // Global blacklist block
-    if (isBlacklisted(message.author.id)) return;
-
-    // AFK notice — ONLY for real @mentions (NOT reply pings)
-    if (message.mentions.users.size > 0) {
-      const repliedUser = message.mentions.repliedUser; // may be null
-      const mentioned = [...message.mentions.users.values()].filter((u) => u.id !== repliedUser?.id);
-
-      for (const user of mentioned) {
-        const afkData = qGetAfk.get(user.id);
-        if (!afkData) continue;
-
-        const e = fdEmbed(`${user.username} is in AFK mode!`, `**Reason:** ${afkData.reason || "No reason"}`);
-        message.channel.send({ embeds: [e] }).catch(() => {});
-      }
-    }
-
-    if (!message.content.startsWith(PREFIX)) return;
-
-    const args = message.content.slice(PREFIX.length).trim().split(/ +/);
-    const cmd = (args.shift() || "").toLowerCase();
-    const member = message.member;
-
-    // !blacklist add/remove/list — OWNER ONLY
-    if (cmd === "blacklist") {
-      if (!isOwnerOrBotOwner(member)) return;
-      message.delete().catch(() => {});
-
-      const sub = (args[0] || "").toLowerCase();
-      const target = message.mentions.users.first();
-      if (sub === "add" && target) {
-        qAddBlacklist.run(target.id);
-        return sendTemp(message.channel, { content: `🚫 ${target.username} has been blacklisted.` }, 5000);
-      }
-
-      if (sub === "remove" && target) {
-        qDelBlacklist.run(target.id);
-        return sendTemp(message.channel, { content: `✅ ${target.username} removed from blacklist.` }, 5000);
-      }
-
-      if (sub === "list") {
-        const rows = qListBlacklist.all();
-        if (!rows.length) return sendTemp(message.channel, { content: "📄 Blacklist is empty." }, 5000);
-        const list = rows.map((r) => `<@${r.user_id}>`).join("\n");
-        return message.channel.send({ embeds: [fdEmbed("🚫 Blacklisted Users", list)], allowedMentions: { parse: [] } }).catch(() => {});
-      }
-
-      return sendTemp(message.channel, { content: "❌ Usage: !blacklist add @user | remove @user | list" }, 5000);
-    }
-// ===== !nuke (3 REAL separate pings, auto delete) =====
-// Usage: !nuke @user [seconds]
-if (cmd === "nuke") {
-  const allowed =
-    member.id === BOT_OWNER_USER_ID ||
-    member.roles.cache.has(ROLE_HEAD_ADMIN) ||
-    member.roles.cache.has(ROLE_ADMIN) ||
-    member.roles.cache.has(FD_PERMS_ROLE_ID) ||
-   member.roles.cache.has(ROLE_TRIAL_ADMIN);
-  if (!allowed) return;
-
-  message.delete().catch(() => {});
-
-  const target = message.mentions.users.first();
-  if (!target) return;
-
-  const seconds = Math.max(3, Math.min(parseInt(args[0], 10) || 10, 60));
-
-  const sentMessages = [];
-
-  // Send 3 REAL pings (separate messages)
-  for (let i = 0; i < 25; i++) {
-    const msg = await message.channel.send({
-      content: `<@${target.id}> 💥`,
-      allowedMentions: { users: [target.id] }
-    }).catch(() => null);
-
-    if (msg) sentMessages.push(msg);
-  }
-
-  // Auto delete after X seconds
-  setTimeout(() => {
-    for (const m of sentMessages) {
-      m.delete().catch(() => {});
-    }
-  }, seconds * 1000);
-
-  return;
-}
-
- // ===== !goon (TROLL COMMAND – OPTION A, MESSAGE CONTENT VIDEO) =====
-if (cmd === "goon") {
-  message.delete().catch(() => {});
-
-  const target = message.mentions.users.first();
-  if (!target) return;
-
-  const allowed =
-    member.id === BOT_OWNER_USER_ID ||
-    member.roles.cache.has(FD_PERMS_ROLE_ID) ||
-    member.roles.cache.has(ROLE_HEAD_ADMIN) ||
-    member.roles.cache.has(ROLE_ADMIN);
-
-  if (!allowed) return;
-
-  const wall = Array(10).fill("💦").join(" ");
-
-  message.channel.send({
-    content: `
-${wall}
-💦 **GOONING ON <@${target.id}>** 💦
-${wall}
-
-https://media.tenor.com/zt-J3QJoWbEAAAPo/licka.mp4
-`,
-    allowedMentions: { users: [target.id] }
-  }).catch(() => {});
-
-  return;
-}
-// ===== !nukefart (3 separate pings + fart chaos, auto delete) =====
-// Usage: !nukefart @user [seconds]
-if (cmd === "nukefart") {
-  const allowed =
-    member.id === BOT_OWNER_USER_ID ||
-    member.roles.cache.has(ROLE_HEAD_ADMIN) ||
-    member.roles.cache.has(ROLE_ADMIN) ||
-    member.roles.cache.has(FD_PERMS_ROLE_ID);
-
-  if (!allowed) return;
-
-  message.delete().catch(() => {});
-
-  const target = message.mentions.users.first();
-  if (!target) {
-    return message.channel.send("❌ Usage: !nukefart @user [seconds]").catch(() => {});
-  }
-
-  // seconds is usually after the mention: args[1]
-  const maybeSeconds = args.find((x) => /^\d+$/.test(x)); // grabs first number anywhere
-  const seconds = Math.max(3, Math.min(parseInt(maybeSeconds || "10", 10), 60));
-
-  const sentMessages = [];
-
-  for (let i = 0; i < 25; i++) {
-    const msg = await message.channel.send({
-      content: `<@${target.id}> 💥💨💦 BOOM FART NUKE 💦💨💥`,
-      allowedMentions: { users: [target.id] },
-    }).catch(() => null);
-
-    if (msg) sentMessages.push(msg);
-  }
-
-  setTimeout(() => {
-    for (const m of sentMessages) m.delete().catch(() => {});
-  }, seconds * 1000);
-
-  return;
-}
-if (cmd === "fzanalyzedb") {
-
-  const allowed =
-    message.author.id === BOT_OWNER_USER_ID ||
-    member.roles.cache.has(ROLE_ADMIN) ||
-    member.roles.cache.has(ROLE_HEAD_ADMIN);
-
-  if (!allowed) return;
-
-  const start = Date.now();
-
-  try {
-    await new Promise((resolve, reject) => {
-      db.get("SELECT 1", (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-
-    const time = Date.now() - start;
-
-    return message.reply({
-      content: `📊 Analyzed database in **${time}ms**.`,
-      allowedMentions: { repliedUser: false }
-    });
-
-  } catch (err) {
-    console.error(err);
-
-    return message.reply({
-      content: "❌ Database error (check console).",
-      allowedMentions: { repliedUser: true }
-    });
-  }
-}
-    // !lv (delete)
-  if (cmd === "lv") {
-  if (!canUseLv(member)) return;
-  message.delete().catch(() => {});
-
-  const pages = await buildLeaderboardPages(message.guild);
-  const sessionId = `${message.guild.id}_${message.channel.id}_lb_${Date.now()}`;
-  leaderboardPages.set(sessionId, { createdAt: Date.now() });
-
-  setTimeout(() => leaderboardPages.delete(sessionId), SESSION_TTL_MS);
-
-  const row = pages.length > 1 ? [makeLbButtons(sessionId, 0, pages.length)] : [];
-  return message.channel.send({ embeds: [pages[0]], components: row, allowedMentions: { parse: [] } }).catch(() => {});
-}
-
-    // !checkvouch (delete)
-    if (cmd === "checkvouch" || cmd === "check-vouch") {
-  if (!canUseLv(member)) return;
-  message.delete().catch(() => {});
-  const target = message.mentions.users.first() || message.author;
-  const count = Number(qGetVouches.get(target.id)?.count ?? 0);
-  const e = fdEmbed("⭐ Vouch Check", `**User:** ${target.username}\n**Vouches:** ${count.toLocaleString()}`);
-  return message.channel.send({ embeds: [e] }).catch(() => {});
-}
-
-    // VOUCH COMMANDS (delete) — FD perms (includes trial admin)
-    if (cmd === "v-give") {
-      if (!isFDPerms(member)) return;
-      message.delete().catch(() => {});
-      const target = message.mentions.users.first();
-      const amt = parseInt(args[1], 10);
-      if (!target || !Number.isFinite(amt)) return;
-      qAddVouches.run(target.id, amt);
-
-      const e = fdEmbed("✅ Vouches Added", `**User:** ${target.username}\n**Amount:** +${amt}\n**By:** ${message.author.username}`);
-      message.channel.send({ embeds: [e] }).catch(() => {});
-      return sendLog(message.guild, e);
-    }
-
-    if (cmd === "v-remove") {
-      if (!isFDPerms(member)) return;
-      message.delete().catch(() => {});
-      const target = message.mentions.users.first();
-      const amt = parseInt(args[1], 10);
-      if (!target || !Number.isFinite(amt)) return;
-      qAddVouches.run(target.id, -amt);
-
-      const nowCount = Number(qGetVouches.get(target.id)?.count ?? 0);
-      if (nowCount < 0) qSetVouches.run(target.id, 0);
-
-      const e = fdEmbed("❌ Vouches Removed", `**User:** ${target.username}\n**Amount:** -${amt}\n**By:** ${message.author.username}`);
-      message.channel.send({ embeds: [e] }).catch(() => {});
-      return sendLog(message.guild, e);
-    }
-
-    if (cmd === "v-clear") {
-      if (!isFDPerms(member)) return;
-      message.delete().catch(() => {});
-      const target = message.mentions.users.first();
-      if (!target) return;
-      qSetVouches.run(target.id, 0);
-
-      const e = fdEmbed("🧹 Vouches Cleared", `**User:** ${target.username}\n**By:** ${message.author.username}`);
-      message.channel.send({ embeds: [e] }).catch(() => {});
-      return sendLog(message.guild, e);
-    }
-
-    // !profile [@user]
-    if (cmd === "profile") {
-      message.delete().catch(() => {});
-      await message.guild.members.fetch().catch(() => {});
-      const target = message.mentions.users.first() || message.author;
-      const e = buildProfileEmbed(message.guild, target.id);
-      return message.channel.send({ embeds: [e], allowedMentions: { parse: [] } }).catch(() => {});
-    }
-
-    // !matchstats
-    if (cmd === "matchstats") {
-      message.delete().catch(() => {});
-      if (message.channel.id !== MATCHBET_CHANNEL_ID) {
-        return sendTemp(message.channel, { content: `❌ Use !matchstats in <#${MATCHBET_CHANNEL_ID}> only.` }, 5000);
-      }
-      const active = getActiveMatch();
-      if (!active || active.teams.length < 2) return sendTemp(message.channel, { content: "❌ No active match set." }, 5000);
-      const e = buildMatchStatsEmbed(active);
-      return message.channel.send({ embeds: [e] }).catch(() => {});
-    }
-
-    // !afk (delete)
-    if (cmd === "afk") {
-      message.delete().catch(() => {});
-      const reason = args.join(" ") || "No reason";
-      qSetAfk.run(message.author.id, reason, Date.now());
-      const e = fdEmbed(`${message.author.username} is in AFK mode!`, `**Reason:** ${reason}`);
-      return message.channel.send({ embeds: [e] }).catch(() => {});
-    }
-
-    // !unafk (manual AFK removal)
-    if (cmd === "unafk") {
-      message.delete().catch(() => {});
-      const afk = qGetAfk.get(message.author.id);
-      if (!afk) {
-        return message.channel
-          .send({ content: "❌ You are not AFK." })
-          .then((m) => setTimeout(() => m.delete().catch(() => {}), 3000))
-          .catch(() => {});
-      }
-
-      qDelAfk.run(message.author.id);
-      const e = fdEmbed(`${message.author.username} Welcome back from AFK!`, ``);
-      return message.channel
-        .send({ embeds: [e] })
-        .then((m) => setTimeout(() => m.delete().catch(() => {}), 3000))
-        .catch(() => {});
-    }
-
-    // !staff (delete)
-    if (cmd === "staff") {
-      message.delete().catch(() => {});
-      try {
-        const embeds = await buildStaffTeamEmbeds(message.guild);
-        for (const e of embeds) {
-          await message.channel.send({ embeds: [e], allowedMentions: { parse: ["users"] } });
-        }
-      } catch (e) {
-        console.error("!staff error:", e);
-        message.channel.send("❌ Staff list failed.").catch(() => {});
-      }
-      return;
-    }
-
-// ===== !say (FD perms) - supports channel + replying (message id/link or reply context) =====
-// Usage:
-//   !say hello
-//   !say #channel hello
-//   !say reply:123456789012345678 hello
-//   !say reply:https://discord.com/channels/GUILD/CHANNEL/MESSAGE hello
-if (cmd === "say") {
-  if (!isFDPerms(member)) return;
-  message.delete().catch(() => {});
-
-  let targetChannel = message.channel;
-  let start = 0;
-
-  // Optional channel as first arg: <#id>
-  const first = args[0];
-  const chMatch = first && first.match(/^<#(\d+)>$/);
-  if (chMatch) {
-    const ch = message.guild.channels.cache.get(chMatch[1]);
-    if (ch) {
-      targetChannel = ch;
-      start = 1;
-    }
-  }
-
-  // Optional reply token: reply:<id or link>
-  let replyTo = null;
-  const maybeReply = args[start];
-  if (maybeReply && maybeReply.toLowerCase().startsWith("reply:")) {
-    const raw = maybeReply.slice("reply:".length);
-
-    // message link -> grab last number
-    const linkMatch = raw.match(/\/(\d{15,25})$/);
-    const idMatch = raw.match(/^(\d{15,25})$/);
-
-    replyTo = (linkMatch && linkMatch[1]) || (idMatch && idMatch[1]) || null;
-    start += 1;
-  } else if (message.reference?.messageId) {
-    // If you used !say while replying to a message, auto reply to that
-    replyTo = message.reference.messageId;
-  }
-
-  const text = args.slice(start).join(" ");
-  if (!text) return;
-
-  try {
-    if (replyTo) {
-      // try fetch the replied message in the target channel
-      const repliedMsg = await targetChannel.messages.fetch(replyTo).catch(() => null);
-      if (repliedMsg) {
-        await repliedMsg.reply({ content: text, allowedMentions: { parse: ["users", "roles"] } }).catch(() => {});
-      } else {
-        // fallback: just send
-        await targetChannel.send({ content: text, allowedMentions: { parse: ["users", "roles"] } }).catch(() => {});
-      }
-    } else {
-      await targetChannel.send({ content: text, allowedMentions: { parse: ["users", "roles"] } }).catch(() => {});
-    }
-
-    // log
-    const log = fdEmbed(
-      "🗣️ !say used",
-      `**By:** <@${message.author.id}>\n**Channel:** <#${targetChannel.id}>\n**Reply:** ${replyTo ? `\`${replyTo}\`` : "None"}\n**Message:**\n${
-        text.length > 900 ? text.slice(0, 900) + "..." : text
-      }`
-    );
-    await sendLog(message.guild, log);
-  } catch {}
-
-  return;
-}
-
-    if (cmd === "dm") {
-      if (!isFDPerms(member)) return;
-      message.delete().catch(() => {});
-      const target = message.mentions.users.first();
-      if (!target) return;
-      const text = args.slice(1).join(" ");
-      if (!text) return;
-
-      await target.send(text).catch(() => {});
-      const log = fdEmbed("📩 !dm used", `**By:** <@${message.author.id}>\n**To:** <@${target.id}>\n**Message:**\n${text.length > 900 ? text.slice(0, 900) + "..." : text}`);
-      await sendLog(message.guild, log);
-      return;
-    }
-
-    // Owner-only resets + setmatch (BOTH owner role + bot owner)
-    if (cmd === "resetall" || cmd === "resetvouches" || cmd === "resetmatch" || cmd === "resetafk") {
-      if (!isOwnerRole(member)) return;
-      message.delete().catch(() => {});
-
-      if (cmd === "resetall") {
-        qResetVouches.run();
-        qResetAfk.run();
-        qResetBlacklist.run();
-        qResetMatches.run();
-        qResetMatchTeams.run();
-        qResetMatchesTable.run();
-      }
-      if (cmd === "resetvouches") qResetVouches.run();
-      if (cmd === "resetafk") qResetAfk.run();
-      if (cmd === "resetmatch") {
-        qResetMatches.run();
-        qResetMatchTeams.run();
-        qResetMatchesTable.run();
-      }
-
-      const e = fdEmbed("♻️ Reset", `Completed: **${cmd}**`);
-      message.channel.send({ embeds: [e] }).catch(() => {});
-      return sendLog(message.guild, e);
-    }
-
-    if (cmd === "setmatch") {
-      if (!isOwnerRole(member)) return;
-      message.delete().catch(() => {});
-
-      const matchName = args.join(" ");
-      if (!matchName) return;
-
-      const teams = parseTeams(matchName);
-      if (teams.length < 2) {
-        return sendTemp(message.channel, { content: "❌ Format must be: TeamA Vs TeamB" }, 5000);
-      }
-
-      const m = setActiveMatch(matchName, teams);
-      const e = fdEmbed("⚽ Match Set", `**Match:** ${m.name}\n**Teams:** ${teams[0]} vs ${teams[1]}\n\nPredictions are **OPEN**.`);
-      message.channel.send({ embeds: [e] }).catch(() => {});
-      return sendLog(message.guild, e);
-    }
-
-    if (cmd === "result") {
-      if (!isFDPerms(member)) return;
-      message.delete().catch(() => {});
-      const winner = args.join(" ") || "N/A";
-      const active = getActiveMatch();
-
-      const e = fdEmbed("🏆 Match Result", `**Match:** ${active?.name || "N/A"}\n**Winner:** ${winner}`);
-      message.channel.send({ embeds: [e] }).catch(() => {});
-      sendLog(message.guild, e).catch(() => {});
-
-      clearActiveMatch();
-      return;
-    }
-
-    // !predict (quick text) — one bet only + channel restricted + avatar in embed
-    if (cmd === "predict") {
-      message.delete().catch(() => {});
-
-      if (message.channel.id !== MATCHBET_CHANNEL_ID) {
-        return sendTemp(message.channel, { content: `❌ Use !predict in <#${MATCHBET_CHANNEL_ID}> only.` }, 5000);
-      }
-
-      const active = getActiveMatch();
-      if (!active || active.teams.length < 2) {
-        return sendTemp(message.channel, { content: "❌ No active match set." }, 5000);
-      }
-
-      const pickRaw = args[0];
-      if (!pickRaw) {
-        return sendTemp(message.channel, { content: `❌ Usage: !predict ${active.teams[0]} (bet optional)` }, 5000);
-      }
-
-      const pick = active.teams.find((t) => t.toLowerCase() === pickRaw.toLowerCase());
-      if (!pick) {
-        return sendTemp(message.channel, {
-          content: `❌ Invalid team.\nChoose one of: **${active.teams[0]}** or **${active.teams[1]}**`,
-        }, 5000);
-      }
-
-      const bet = args.slice(1).join(" ") || "None";
-      const ok = savePrediction(active.matchId, message.author.id, pick, bet);
-
-      if (!ok) {
-        return sendTemp(message.channel, { content: `❌ You already placed a bet for **${active.name}** and can’t change it.` }, 5000);
-      }
-
-      const embed = new EmbedBuilder()
-        .setColor(EMBED_COLOR)
-        .setTitle(`${active.name}  Match\nPrediction`)
-        .setDescription(`**Prediction:** ${pick}\n**Bet:** ${bet}\n**Please wait until the end of the match.**`)
-        .setThumbnail(message.author.displayAvatarURL({ size: 256, extension: "png" }))
-        .setFooter({ text: `Futzone Prediction by ${message.author.username}` })
-        .setTimestamp();
-
-      return message.channel.send({ embeds: [embed] }).catch(() => {});
-    }
-if (cmd === "fart") {
-  message.delete().catch(() => {});
-
-  const target = message.mentions.users.first() || message.author;
-
-  const msg =
-    target.id === message.author.id
-      ? `💨 <@${message.author.id}> farted… on themselves. nasty 😭`
-      : `💨 <@${message.author.id}> farted on <@${target.id}> 😭`;
-
-  return message.channel.send({
-    content: msg,
-    allowedMentions: { users: [message.author.id, target.id] },
-  }).catch(() => {});
-}
-// ===== !react (FD perms) - react to a message by reply, id, or link =====
-// Usage:
-//   (reply to a message) !react 😂
-//   !react 123456789012345678 😂
-//   !react https://discord.com/channels/GUILD/CHANNEL/MESSAGE 😂
-if (cmd === "react") {
-  if (!isFDPerms(member)) return;
-  message.delete().catch(() => {});
-
-  let targetMsgId = null;
-  let emoji = null;
-
-  // If user replied to a message, use that
-  if (message.reference?.messageId) {
-    targetMsgId = message.reference.messageId;
-    emoji = args.join(" ");
-  } else {
-    const first = args[0];
-    const second = args[1];
-
-    // first can be message id or link
-    const linkMatch = first && first.match(/\/(\d{15,25})$/);
-    const idMatch = first && first.match(/^(\d{15,25})$/);
-
-    targetMsgId = (linkMatch && linkMatch[1]) || (idMatch && idMatch[1]) || null;
-    emoji = (targetMsgId ? (second || "") : first) + (targetMsgId && args.slice(2).length ? " " + args.slice(2).join(" ") : "");
-    emoji = emoji.trim();
-  }
-
-  if (!targetMsgId || !emoji) return;
-
-  try {
-    const msgToReact = await message.channel.messages.fetch(targetMsgId).catch(() => null);
-    if (!msgToReact) return;
-
-    await msgToReact.react(emoji).catch(() => {});
-    // optional log
-    const log = fdEmbed("💠 !react used", `**By:** <@${message.author.id}>\n**Message ID:** \`${targetMsgId}\`\n**Emoji:** ${emoji}`);
-    await sendLog(message.guild, log);
-  } catch {}
-
-  return;
-}
-const RULES_CHANNEL_ID = "1270752793119948904"; 
-
 async function sendRuleBook() {
     try {
         const channel = await client.channels.fetch(RULES_CHANNEL_ID).catch(() => null);
@@ -2139,46 +1607,32 @@ If you feel you were unfairly punished, you can dispute your case with: **Alfie*
     }
 }
 
-// Add this to your messageCreate handler for manual updates
-if (cmd === "rules") {
-    if (!isFDPerms(message.member)) return;
-    await sendRuleBook();
-    message.reply("✅ Rules updated.").then(m => setTimeout(() => m.delete(), 5000));
-}
-    // !predictions [team...] (PAGINATED + PERMS + FILTER)
-    if (cmd === "predictions") {
-      if (!canUsePredictions(member)) return;
-      message.delete().catch(() => {});
-      if (message.channel.id !== MATCHBET_CHANNEL_ID) {
-        return sendTemp(message.channel, { content: `❌ Use !predictions in <#${MATCHBET_CHANNEL_ID}> only.` }, 5000);
+/* =========================
+   MESSAGES (join welcome, roster, AFK pings)
+========================= */
+client.on("messageCreate", async (message) => {
+  try {
+    if (message.type === MessageType.UserJoin) return await sendWelcome(message);
+    if (message.author.bot || !message.guild) return;
+
+    rememberMember(message.member);
+    message.mentions.members?.forEach((m) => rememberMember(m));
+
+    // Global blacklist block
+    if (isBlacklisted(message.author.id)) return;
+
+    // AFK notice — ONLY for real @mentions (NOT reply pings)
+    if (message.mentions.users.size > 0) {
+      const repliedUser = message.mentions.repliedUser; // may be null
+      const mentioned = [...message.mentions.users.values()].filter((u) => u.id !== repliedUser?.id);
+
+      for (const user of mentioned) {
+        const afkData = qGetAfk.get(user.id);
+        if (!afkData) continue;
+
+        const e = fdEmbed(`${user.username} is in AFK mode!`, `**Reason:** ${afkData.reason || "No reason"}`);
+        message.channel.send({ embeds: [e] }).catch(() => {});
       }
-
-      const active = getActiveMatch();
-      if (!active || active.teams.length < 2) return sendTemp(message.channel, { content: "❌ No active match set." }, 5000);
-
-      const filterRaw = args.join(" ").trim();
-      let filterTeam = null;
-
-      if (filterRaw) {
-        filterTeam = active.teams.find((t) => t.toLowerCase() === filterRaw.toLowerCase());
-        if (!filterTeam) {
-          return sendTemp(message.channel, { content: `❌ Invalid team. Choose: **${active.teams[0]}** or **${active.teams[1]}**` }, 5000);
-        }
-      }
-
-      await message.guild.members.fetch().catch(() => {});
-
-      const sessionId = `${message.guild.id}_${message.channel.id}_${Date.now()}`;
-      predictionPages.set(sessionId, { matchId: active.matchId, matchName: active.name, createdAt: Date.now(), filterTeam });
-
-      const { embed, totalPages, pageIndex } = buildPredictionsEmbed(message.guild, active, 0, filterTeam);
-      const row = makePredButtons(sessionId, pageIndex, totalPages);
-
-      setTimeout(() => predictionPages.delete(sessionId), SESSION_TTL_MS);
-
-      return message.channel
-        .send({ embeds: [embed], components: totalPages > 1 ? [row] : [], allowedMentions: { parse: [] } })
-        .catch(() => {});
     }
   } catch (err) {
     console.error("messageCreate error:", err);
